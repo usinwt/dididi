@@ -5,20 +5,16 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{Local, Timelike};
+use chrono::{Datelike, Local, TimeZone};
 
 #[cfg(windows)]
 mod win {
     use std::ffi::OsStr;
     use std::iter::once;
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use std::thread;
-    use std::time::Duration;
-
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_LOOP, SND_NODEFAULT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MessageBeep, MB_ICONEXCLAMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+        MessageBoxW, MB_ICONEXCLAMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -26,14 +22,15 @@ mod win {
     }
 
     pub fn alert(message: &str) {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let beeper = thread::spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
-                unsafe { MessageBeep(MB_ICONEXCLAMATION) };
-                thread::sleep(Duration::from_millis(900));
-            }
-        });
+        // 循环播放系统「感叹号」提示音，直到弹窗被关闭。
+        let alias = wide("SystemExclamation");
+        unsafe {
+            PlaySoundW(
+                alias.as_ptr(),
+                0 as _,
+                SND_ALIAS | SND_ASYNC | SND_LOOP | SND_NODEFAULT,
+            );
+        }
 
         let text = wide(message);
         let caption = wide("闹钟提醒 - Rust Alarm");
@@ -46,8 +43,14 @@ mod win {
             );
         }
 
-        stop.store(true, Ordering::Relaxed);
-        let _ = beeper.join();
+        // 停止响铃（传空串 + SND_ASYNC）。
+        unsafe {
+            PlaySoundW(
+                wide("").as_ptr(),
+                0 as _,
+                SND_ASYNC | SND_NODEFAULT,
+            );
+        }
     }
 }
 
@@ -90,10 +93,18 @@ fn parse_delay(s: &str) -> Option<Duration> {
 /// 计算到今天 h:m 的秒数；若该时刻已过，则顺延到明天。
 fn seconds_until(h: u32, m: u32) -> Duration {
     let now = Local::now();
-    let mut target = now.with_hour(h).and_then(|t| t.with_minute(m)).and_then(|t| t.with_second(0)).unwrap();
-    if target <= now {
-        target += chrono::Duration::days(1);
-    }
+    let (y, mo, d) = (now.year(), now.month(), now.day());
+    let today = Local.with_ymd_and_hms(y, mo, d, h, m, 0).single();
+    let target = match today {
+        Some(t) if t > now => t,
+        _ => {
+            // 今天已过或时间不存在（如夏令时跳变），顺延到明天。
+            let tomorrow = now + chrono::Duration::days(1);
+            Local.with_ymd_and_hms(tomorrow.year(), tomorrow.month(), tomorrow.day(), h, m, 0)
+                .single()
+                .unwrap_or(now + chrono::Duration::days(1))
+        }
+    };
     let secs = (target - now).num_seconds().max(0) as u64;
     Duration::from_secs(secs)
 }
